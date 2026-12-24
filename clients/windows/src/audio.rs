@@ -124,7 +124,7 @@ impl Drop for Playback {
 }
 
 fn play(pcm: &mut Vec<u8>, stop: &AtomicBool) {
-    if pcm.is_empty() || pcm.len() % 2 != 0 || stop.load(Ordering::SeqCst) { return; }
+    if pcm.is_empty() || (pcm.len() & 1) != 0 || stop.load(Ordering::SeqCst) { return; }
     let format = WaveFormat { tag: 1, channels: 1, rate: 24_000, bytes_per_second: 48_000,
         block_align: 2, bits: 16, extra: 0 };
     let mut header = Box::new(WaveHeader { data: pcm.as_mut_ptr(), len: pcm.len() as u32,
@@ -208,8 +208,12 @@ fn stream_microphone(stop: &AtomicBool, tx: &SyncSender<Result<Vec<u8>, String>>
             }
             let count = (std::ptr::read_volatile(addr_of_mut!(r.header.recorded)) as usize).min(r.bytes.len()) & !1;
             if count > 0 {
-                if let Err(err) = tx.try_send(Ok(r.bytes[..count].to_vec())) {
-                    if let mpsc::TrySendError::Full(Ok(mut dropped)) = err { dropped.fill(0); }
+                if let Err(
+                    mpsc::TrySendError::Full(Ok(mut dropped))
+                    | mpsc::TrySendError::Disconnected(Ok(mut dropped)),
+                ) = tx.try_send(Ok(r.bytes[..count].to_vec()))
+                {
+                    dropped.fill(0);
                 }
             }
             r.bytes.fill(0);

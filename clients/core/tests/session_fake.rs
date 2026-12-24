@@ -201,7 +201,7 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[1]["error"], "no_frame_mapping");
 
     let results = send(json!({"cmds": [
-        {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
+        {"cmd_id": "legacy2", "line": "click 10 20", "seq": 1},
         {"cmd_id": "missing", "line": "click 10 20"}
     ]}));
     assert_eq!(results[0]["ok"], true);
@@ -962,14 +962,14 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 
 #[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
-    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
+    let open = |id: &str, name: &str, mode: &str| json!([{"cmd_id": id, "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
-    let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
+    let r = command(&mut brain, &mut c, open("c1", "Notepad", "dry-run"));
     assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    let r = command(&mut brain, &mut c, open("Notepad", "background"));
+    let r = command(&mut brain, &mut c, open("c1", "Notepad", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
-    let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    let r = command(&mut brain, &mut c, open("c2", "fixtureapp.exe", "background"));
     assert_eq!(
         r[0]["error"],
         json!("bad_command: this client cannot open apps or folders yet")
@@ -1039,7 +1039,9 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
-    brain.say("computer.commands", batch);
+    brain.say("computer.commands", json!({"cmds": [
+        cmd("c4", "hold shift"), cmd("c5", "wait 60"), cmd("c6", "press a")
+    ]}));
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
     brain.say("computer.label.updated", json!({"label": "Paused"}));

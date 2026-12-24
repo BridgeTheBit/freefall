@@ -84,14 +84,25 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        run_real(&a, print, false, false, None, false, false, false)
+        run_real(&a, print, LaunchOptions::default())
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String), interactive: bool, drive_consent: bool, audio: Option<&[u8]>, voice: bool, say: bool, live: bool) -> Result<(), String> {
+#[derive(Clone, Copy, Default)]
+struct LaunchOptions<'a> {
+    interactive: bool,
+    drive_consent: bool,
+    audio: Option<&'a [u8]>,
+    voice: bool,
+    say: bool,
+    live: bool,
+}
+
+fn run_real(a: &Args, print: impl FnMut(String), options: LaunchOptions<'_>) -> Result<(), String> {
+    let LaunchOptions { interactive, drive_consent, audio, voice, say, live } = options;
     if !interactive && (audio.is_some() || voice || say || live) { return Err("voice requires the interactive launcher".into()); }
     if a.mode == freefall_client_core::protocol::Mode::Drive && !drive_consent {
         return Err("drive mode requires explicit interactive consent; launch with --ui".into());
@@ -121,7 +132,7 @@ fn run_real(a: &Args, print: impl FnMut(String), interactive: bool, drive_consen
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print, interactive, drive_consent, audio, voice, say, live)
+        real(a, owner_token, print, options)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -144,7 +155,8 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String), interactive: bool, drive_consent: bool, audio: Option<&[u8]>, voice: bool, say: bool, live: bool) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String), options: LaunchOptions<'_>) -> Result<(), String> {
+    let LaunchOptions { interactive, drive_consent, audio, voice, say, live } = options;
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -173,13 +185,19 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String), inter
         } else { Gate::terminal(a.yes) }.sharing(sharing)),
         owner_token,
     };
-    runner::run_interactive(CLIENT_NAME, a, backends, hooks, output, drive_consent,
-        interactive.then(|| Box::new(|summary: &str, timeout| ui::ask_for("Confirm action", summary, timeout)) as Box<dyn FnMut(&str, std::time::Duration) -> bool>), audio, ink, voice_sink, say_sink,
-        live_source.as_mut().map(|s| s as &mut dyn runner::LiveInput))
+    runner::run_interactive(CLIENT_NAME, a, backends, hooks, output, runner::InteractiveOptions {
+        drive_consent,
+        confirm_action: interactive.then(|| Box::new(|summary: &str, timeout| ui::ask_for("Confirm action", summary, timeout)) as Box<dyn FnMut(&str, std::time::Duration) -> bool>),
+        audio,
+        ink,
+        voice: voice_sink,
+        say: say_sink,
+        live: live_source.as_mut().map(|s| s as &mut dyn runner::LiveInput),
+    })
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String), _: bool, _: bool, _: Option<&[u8]>, _: bool, _: bool, _: bool) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String), _: LaunchOptions<'_>) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -227,7 +245,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {}, false, false, None, false, false, false)
+            real(&runner::parse_args(&[]).unwrap(), None, |_| {}, LaunchOptions::default())
                 .unwrap_err()
                 .contains("Windows only")
         );

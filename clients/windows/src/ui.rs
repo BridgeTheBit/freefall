@@ -149,13 +149,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if PCM.with(|p| p.borrow().is_some()) { return LRESULT(0); }
                     if !ask("Live microphone consent", "Allow continuous microphone capture for up to five minutes? Audio will stream to the live model after the sharing confirmation. Stop Freefall or press Esc twice to stop. Live mode is dry-run only.") { return LRESULT(0); }
                     let app = field(hwnd, 2).unwrap_or_default();
-                    match selection("dry-run", "Live voice session", &app) {
-                        Ok(args) => {
-                            LIVE.with(|v| v.set(true));
-                            CHOICE.with(|c| *c.borrow_mut() = Some(args));
-                            let _ = DestroyWindow(hwnd);
-                        }
-                        Err(_) => {}
+                    if let Ok(args) = selection("dry-run", "Live voice session", &app) {
+                        LIVE.with(|v| v.set(true));
+                        CHOICE.with(|c| *c.borrow_mut() = Some(args));
+                        let _ = DestroyWindow(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -282,7 +279,14 @@ pub fn launch() -> i32 {
             if line.starts_with("say: ") || line.starts_with("plan ") || line.contains(" ok=false ")
                 || line.starts_with("log: ") || line.starts_with("stopped:") { replies.push(line.clone()); }
             println!("{line}");
-        }, true, drive, pcm.as_deref(), voice, speech, live);
+        }, crate::LaunchOptions {
+            interactive: true,
+            drive_consent: drive,
+            audio: pcm.as_deref(),
+            voice,
+            say: speech,
+            live,
+        });
         if let Some(bytes) = &mut pcm { bytes.fill(0); }
         let (message, flags) = match result {
             Ok(()) => (if replies.is_empty() { "Task finished. See the console for results.".into() }

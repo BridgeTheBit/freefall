@@ -398,7 +398,7 @@ impl<T: Transport> Client<T> {
 
     /// Send one bounded PCM16 mono utterance after the caller obtained consent.
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
-        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 24_000 * 2 * 5 {
+        if pcm.is_empty() || (pcm.len() & 1) != 0 || pcm.len() > 24_000 * 2 * 5 {
             return Err("invalid or oversized audio recording".into());
         }
         self.t.send_binary(media::encode(MediaKind::AudioIn, self.now(), 0, pcm))?;
@@ -415,7 +415,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_live_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
-        if self.stopped || pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 24_000 * 2 / 2 {
+        if self.stopped || pcm.is_empty() || (pcm.len() & 1) != 0 || pcm.len() > 24_000 * 2 / 2 {
             return Err("invalid live audio chunk".into());
         }
         self.t.send_binary(media::encode(MediaKind::AudioIn, self.now(), 0, pcm))
@@ -537,7 +537,7 @@ impl<T: Transport> Client<T> {
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(bytes)) => {
                 if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&bytes)
-                    && pcm.len() % 2 == 0 && !pcm.is_empty() && pcm.len() <= 24_000 * 2 * 5
+                    && (pcm.len() & 1) == 0 && !pcm.is_empty() && pcm.len() <= 24_000 * 2 * 5
                     && !self.stopped && let Some(voice) = &mut self.voice {
                     voice(pcm);
                 }

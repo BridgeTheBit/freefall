@@ -204,7 +204,7 @@ pub fn run_with_output(
     hooks: RunHooks,
     output: impl FnMut(String),
 ) -> Result<(), String> {
-    run_interactive(client_name, a, backends, hooks, output, false, None, None, None, None, None, None)
+    run_interactive(client_name, a, backends, hooks, output, InteractiveOptions::default())
 }
 
 /// An explicitly consented microphone source. Opening it is deferred until
@@ -215,6 +215,21 @@ pub trait LiveInput {
     fn stop(&mut self);
 }
 
+/// A local decision on an action, bounded by the supplied timeout.
+pub type ActionConfirmation = Box<dyn FnMut(&str, Duration) -> bool>;
+
+/// Optional interactive capabilities. The default authorizes no input.
+#[derive(Default)]
+pub struct InteractiveOptions<'a> {
+    pub drive_consent: bool,
+    pub confirm_action: Option<ActionConfirmation>,
+    pub audio: Option<&'a [u8]>,
+    pub ink: Option<crate::session::InkSink>,
+    pub voice: Option<crate::session::VoiceSink>,
+    pub say: Option<crate::session::SaySink>,
+    pub live: Option<&'a mut dyn LiveInput>,
+}
+
 /// Interactive clients must obtain explicit drive consent before calling this.
 /// Headless callers use `run_with_output`, which never authorizes Drive.
 pub fn run_interactive(
@@ -223,14 +238,17 @@ pub fn run_interactive(
     backends: Backends,
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
-    drive_consent: bool,
-    confirm_action: Option<Box<dyn FnMut(&str, Duration) -> bool>>,
-    audio: Option<&[u8]>,
-    ink: Option<crate::session::InkSink>,
-    voice: Option<crate::session::VoiceSink>,
-    say: Option<crate::session::SaySink>,
-    mut live: Option<&mut dyn LiveInput>,
+    options: InteractiveOptions<'_>,
 ) -> Result<(), String> {
+    let InteractiveOptions {
+        drive_consent,
+        confirm_action,
+        audio,
+        ink,
+        voice,
+        say,
+        live,
+    } = options;
     if live.is_some() && (hooks.consent.is_none() || confirm_action.is_none() || a.mode != Mode::DryRun || audio.is_some()) {
         return Err("live voice requires interactive consent and dry-run mode".into());
     }
@@ -325,7 +343,7 @@ pub fn run_interactive(
         output("first capture sent no frame".into());
     }
     let start = Instant::now();
-    let outcome = if let Some(source) = live.as_deref_mut() {
+    let outcome = if let Some(source) = live {
         let result = run_live(&mut c, source, speak_live, Duration::from_secs(a.seconds));
         source.stop();
         let _ = c.stop_live();
