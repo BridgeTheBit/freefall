@@ -41,7 +41,7 @@ jobs:
       - name: Build release client
         run: cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
       - name: Upload Windows client executable
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: freefall-windows-client-${{ github.sha }}
           path: clients/target/release/freefall-windows.exe
