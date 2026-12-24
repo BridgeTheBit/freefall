@@ -5,10 +5,46 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
+freefall-windows --ui                 # native task launcher (also the default)
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
+
+The native launcher accepts a task and optional private executable name. Choose
+Dry run, Background (requires a private app), or Drive. Drive asks for consent
+for each task before starting. Screen sharing asks for the scope and recipients
+on every launcher run. Every acting command in the launcher requires a local
+decision. The confirmation window shows the command and its frame and element
+references. It closes on expiry or cancellation. Local action details can include
+typed secrets and are shown only in a window excluded from capture. If Windows
+cannot exclude the window, confirmation is denied. A declined action stops the run.
+
+Secure field commands also require a matching brain request with the exact line
+and command ID. The client consumes the local approval once, within 60 seconds,
+and checks the session. Older brains that omit the action cannot authorize these
+commands. The command line cannot authorize Drive. Press Esc twice or use the
+Stop Freefall control to stop a run. The control requires Windows capture exclusion.
+
+Record opens the default microphone only after a separate consent dialog. Stop
+keeps up to five seconds in memory and Cancel discards it. Clear the task field
+to use the recording. The recording is sent for transcription only after the
+sharing dialog identifies recipients and the user accepts. The brain must have
+speech transcription configured. Play voice replies opts into playback of incoming
+voice packets. Speak replies locally opts into Windows System.Speech through
+the installed Windows PowerShell and .NET speech components.
+
+Live microphone starts a separate consent flow for continuous 24 kHz mono
+streaming to Google Gemini Live (gemini-live-1). The brain may use its configured
+endpoint. The client waits for the matching provider acknowledgement before
+opening the microphone. Live is limited to dry-run input and five minutes.
+Stop Freefall or Esc twice ends streaming. A refused or different provider
+fails closed. A configured brain and provider access are required.
+
+The task form closes during the run and reopens afterward. The final dialog
+includes dry run plans, replies and failures. Keyboard traversal uses native
+dialog navigation. Initial sizing follows system DPI. Moving between monitors
+with different DPI settings still needs desktop validation and layout work.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
@@ -68,11 +104,45 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+The launcher can render legacy rectangle and oval ink on full screen sessions. It rejects
+out of frame geometry and avoids password manager windows. Private sessions
+disable ink until live clipping to the bound windows is available. The overlay
+requires capture exclusion and expires within five seconds. Other shapes and the
+extended drawing protocol remain unimplemented.
+
+Voice recording and packet playback use Windows multimedia APIs. Device selection,
+full drawing protocol support and private-window drawing remain unimplemented.
+The client advertises `live` and `voice.out` only when enabled, and does not
+advertise `draw`.
+The launcher has no live progress view. Desktop behavior, capture exclusion,
+microphone drivers, audio playback, input hooks and packaging still need validation.
+
+## Build and validation prerequisites
+
+Use the pinned Rust toolchain from `.github/workflows/ci.yml` and the
+`x86_64-pc-windows-msvc` target. Linking on Windows requires the MSVC build tools
+and Windows SDK. Cargo needs the locked dependencies already cached or access to
+fetch them. The following commands are for a future validation environment.
+They have not been run for these changes.
+
+```powershell
+cargo check --locked --offline --manifest-path clients/Cargo.toml -p freefall-windows --target x86_64-pc-windows-msvc
+cargo clippy --locked --offline --manifest-path clients/Cargo.toml -p freefall-windows --all-targets -- -D warnings
+cargo test --locked --offline --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-windows
+cargo test --locked --offline --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-linux
+```
+
+Run the Linux backend tests on Linux with its system libraries available.
+For the shared protocol, use the project's configured Python test environment
+to run `python -m pytest tests/test_protocol_spec.py`.
+
+Desktop end to end tests need an interactive Windows desktop and a Python
+environment with the brain installed. Set `FREEFALL_WINDOWS_E2E=1` and
+`FREEFALL_PYTHON` to that interpreter for the existing desktop tests. These tests
+can move the pointer and type on the desktop. Validate the new dialogs, consent
+expiry, Stop, capture exclusion, microphone recording and playback separately.
+The MSI build script downloads Python and wheels and installs WiX in its output
+directory. It requires host Python 3.13, .NET and network access.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -181,14 +251,9 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
   Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
-  entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
-  Windows preview plans each task and shows what it would do, and does not
-  click or type yet. It starts the brain in its own minimized window through
-  `freefall-brain.cmd`, unless a brain already answers. It waits up to a
-  minute for the connection check to pass (`freefall-windows --fake` with no
-  task: fake backends, so the check installs no input hooks and captures no
-  screen), then asks for tasks and runs each one with `freefall-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
+  entry "Freefall" (all users) runs `freefall.cmd`, which opens the native
+  task launcher. The client starts the bundled brain when needed as described
+  above. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
 - **Package check.** Before installing anything, the `msi` CI job and the

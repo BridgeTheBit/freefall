@@ -31,6 +31,10 @@ pub mod winlist;
 
 #[cfg(windows)]
 pub mod win;
+#[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod audio;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
@@ -62,6 +66,10 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() || args == ["--ui"] {
+        return ui::launch();
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -76,14 +84,18 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        run_real(&a, print)
+        run_real(&a, print, false, false, None, false, false, false)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, print: impl FnMut(String), interactive: bool, drive_consent: bool, audio: Option<&[u8]>, voice: bool, say: bool, live: bool) -> Result<(), String> {
+    if !interactive && (audio.is_some() || voice || say || live) { return Err("voice requires the interactive launcher".into()); }
+    if a.mode == freefall_client_core::protocol::Mode::Drive && !drive_consent {
+        return Err("drive mode requires explicit interactive consent; launch with --ui".into());
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -109,7 +121,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token, print, interactive, drive_consent, audio, voice, say, live)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -132,25 +144,42 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String), interactive: bool, drive_consent: bool, audio: Option<&[u8]>, voice: bool, say: bool, live: bool) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let controls = if interactive { Some(win::controls::Controls::start()?) } else { None };
+    let ink = controls.as_ref().map(|c| c.ink_sink());
+    let playback = if voice && interactive { Some(audio::Playback::start()?) } else { None };
+    let voice_sink = playback.as_ref().map(|p| p.sink());
+    let speech = if say && interactive { Some(audio::Speech::start()?) } else { None };
+    let say_sink = speech.as_ref().map(|s| s.sink());
+    let sharing = disclosure(a);
+    let dialog_scope = if live { format!("{sharing}\nYour microphone and screen stream to Google Gemini Live (gemini-live-1) until stopped. The brain may use its configured endpoint.") }
+        else if audio.is_some() { format!("{sharing}\nYour recorded speech is also sent for transcription.") } else { sharing.clone() };
+    let mut live_source = live.then(audio::LiveCapture::default);
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(if interactive {
+            Gate::new(None, false, Box::new(move |q| {
+                let question = q.split("Press Enter to accept").next().unwrap_or(q);
+                Some(if ui::ask("Screen sharing", &format!("{dialog_scope}\n\n{question}")) { "yes" } else { "no" }.into())
+            }))
+        } else { Gate::terminal(a.yes) }.sharing(sharing)),
         owner_token,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_interactive(CLIENT_NAME, a, backends, hooks, output, drive_consent,
+        interactive.then(|| Box::new(|summary: &str, timeout| ui::ask_for("Confirm action", summary, timeout)) as Box<dyn FnMut(&str, std::time::Duration) -> bool>), audio, ink, voice_sink, say_sink,
+        live_source.as_mut().map(|s| s as &mut dyn runner::LiveInput))
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String), _: bool, _: bool, _: Option<&[u8]>, _: bool, _: bool, _: bool) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -198,7 +227,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, |_| {}, false, false, None, false, false, false)
                 .unwrap_err()
                 .contains("Windows only")
         );

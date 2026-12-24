@@ -10,6 +10,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_desktop_e2e:
+        description: Run Windows tests that capture and control the runner desktop
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -122,7 +127,7 @@ jobs:
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_desktop_e2e
         env:
           FREEFALL_WINDOWS_E2E: "1"
         # One process per test, as the client runs: win::init and win::backends

@@ -4,8 +4,8 @@
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
   files and passes the three variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
+  entry "Freefall" runs freefall.cmd, which opens the native task launcher.
+  The installer shows the license, progress, and a last page that says
   where Freefall went and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu

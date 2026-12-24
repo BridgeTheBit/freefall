@@ -33,8 +33,8 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (requires interactive consent; headless runs
+refuse it). On Windows, launch `freefall-windows --ui` for the native task form.
 
 ## Linux client
 

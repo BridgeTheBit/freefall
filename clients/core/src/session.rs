@@ -5,7 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -18,7 +18,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind, EVENT_TAG};
 use crate::transport::{Incoming, Transport};
 use crate::typed::without_typed_text;
 
@@ -29,6 +29,8 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    pub live: bool,
+    pub voice_output: bool,
     pub confirm: ConfirmPolicy,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
@@ -49,6 +51,8 @@ impl ClientConfig {
             mode: Mode::DryRun,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
+            live: false,
+            voice_output: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
@@ -135,6 +139,29 @@ fn leaves_field_then_types(line: &Line) -> bool {
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+const APPROVAL_LIFETIME: Duration = Duration::from_secs(60);
+pub type InkSink = Box<dyn FnMut(Option<([i32; 4], u32, bool)>)>;
+pub type VoiceSink = Box<dyn FnMut(&[u8])>;
+pub type SaySink = Box<dyn FnMut(&str)>;
+
+/// Validate a legacy rectangle in frame pixels and map it to screen pixels.
+/// Reject incomplete or out of bounds geometry rather than expanding it.
+pub fn ink_rect(params: &Value, m: Mapping) -> Option<[i32; 4]> {
+    let num = |k| params.get(k)?.as_i64();
+    let (x, y, w, h) = (num("x")?, num("y")?, num("w")?, num("h")?);
+    if w <= 0 || h <= 0 || x.checked_add(w)? > m.frame[0] as i64 || y.checked_add(h)? > m.frame[1] as i64 { return None; }
+    let (a, b) = m.to_global(x, y).ok()?;
+    let (c, d) = m.to_global(x + w - 1, y + h - 1).ok()?;
+    let rect = [a.floor(), b.floor(), (c - a + 1.0).floor(), (d - b + 1.0).floor()];
+    if rect.iter().any(|v| !v.is_finite() || *v < i32::MIN as f64 || *v > i32::MAX as f64) { return None; }
+    Some(rect.map(|v| v as i32))
+}
+
+struct Approval {
+    session: String,
+    line: String,
+    expires: Instant,
+}
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -188,10 +215,19 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    stop_reason: Option<&'static str>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Local interactive confirmation; absent clients use the configured policy.
+    confirm_action: Option<Box<dyn FnMut(&str, Duration) -> bool>>,
+    confirm_each_action: bool,
+    ink: Option<InkSink>,
+    voice: Option<VoiceSink>,
+    say: Option<SaySink>,
+    approvals: HashMap<String, Approval>,
+    seen_commands: HashSet<String>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -228,7 +264,15 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            stop_reason: None,
             monitor: None,
+            confirm_action: None,
+            confirm_each_action: false,
+            ink: None,
+            voice: None,
+            say: None,
+            approvals: HashMap::new(),
+            seen_commands: HashSet::new(),
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -246,6 +290,22 @@ impl<T: Transport> Client<T> {
     pub fn stopped(&self) -> bool {
         self.stopped
     }
+
+    pub fn stop_reason(&self) -> Option<&'static str> { self.stop_reason }
+
+    pub fn set_confirm_action(&mut self, ask: Box<dyn FnMut(&str, Duration) -> bool>) {
+        self.confirm_action = Some(ask);
+        self.confirm_each_action = true;
+    }
+
+    /// Require a local decision for every acting command in interactive clients.
+    pub fn require_action_confirmation(&mut self) {
+        self.confirm_each_action = true;
+    }
+
+    pub fn set_ink(&mut self, sink: InkSink) { self.ink = Some(sink); }
+    pub fn set_voice(&mut self, sink: VoiceSink) { self.voice = Some(sink); }
+    pub fn set_say(&mut self, sink: SaySink) { self.say = Some(sink); }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
@@ -271,6 +331,8 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.live { capabilities.push("live".into()); }
+        if self.cfg.voice_output { capabilities.push("voice.out".into()); }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -305,22 +367,10 @@ impl<T: Transport> Client<T> {
         }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        let Some(expected) = expected else {
-            while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
-                if let Some(BrainEvent::SessionCreated(c)) = event {
-                    return Ok(c);
-                }
-            }
-            return Err("no session.created from the brain".into());
-        };
-        // Until the brain proves the token, nothing it sends is acted on:
-        // only session.created is read and every other event is dropped (no
-        // command runs, no element table or confirmation reply goes out), as
-        // in the Mac app. A brain started with a token closes a session that
-        // does not prove it; one that does not answer is no more ours.
+        // Startup never dispatches messages. The caller obtains sharing consent
+        // after session.created and before pumping the session.
         while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+            let text = match self.t.recv(deadline.saturating_duration_since(Instant::now())) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
@@ -332,17 +382,43 @@ impl<T: Transport> Client<T> {
             let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
                 continue;
             };
-            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+            if expected.as_ref().is_some_and(|expected| !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected))) {
                 return Err(NOT_OURS.into());
             }
+            if c.session.is_empty() { return Err("empty session id".into()); }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
-        Err(format!("{NOT_OURS} (no session.created from the brain)"))
+        Err("no session.created from the brain".into())
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Send one bounded PCM16 mono utterance after the caller obtained consent.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 24_000 * 2 * 5 {
+            return Err("invalid or oversized audio recording".into());
+        }
+        self.t.send_binary(media::encode(MediaKind::AudioIn, self.now(), 0, pcm))?;
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start and stop are called only by the consent-gated live runner.
+    pub fn start_live(&mut self, provider: &str, speak: bool) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({ "provider": provider, "speak": speak }))
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn send_live_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.stopped || pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 24_000 * 2 / 2 {
+            return Err("invalid live audio chunk".into());
+        }
+        self.t.send_binary(media::encode(MediaKind::AudioIn, self.now(), 0, pcm))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -459,11 +535,40 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&bytes)
+                    && pcm.len() % 2 == 0 && !pcm.is_empty() && pcm.len() <= 24_000 * 2 * 5
+                    && !self.stopped && let Some(voice) = &mut self.voice {
+                    voice(pcm);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
+        let envelope: Envelope = serde_json::from_str(&text).map_err(|e| format!("bad envelope: {e}"))?;
+        if self.session.is_none() || envelope.session != self.session {
+            return Err("message belongs to a different session".into());
+        }
+        if envelope.kind == ev::INK_DRAW {
+            if let Some(sink) = &mut self.ink {
+                // Private windows can move or become occluded. Until the overlay
+                // supports live clipping, only draw on a full screen session.
+                let shape = envelope.data.get("shape").and_then(Value::as_str);
+                let mark = if !self.stopped && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+                    && matches!(shape, Some("rect" | "circle" | "ellipse")) {
+                    self.frames.back().and_then(|(_, m)| ink_rect(&envelope.data["params"], *m)).and_then(|rect| {
+                        let overlaps = self.cfg.hide_password_managers && self.b.capture.password_manager_windows().iter().any(|r|
+                            (rect[0] as f64) < r[0]+r[2] && (rect[0] as f64 + rect[2] as f64) > r[0]
+                            && (rect[1] as f64) < r[1]+r[3] && (rect[1] as f64 + rect[3] as f64) > r[1]);
+                        (!overlaps).then_some((rect, envelope.data.get("ttl_ms").and_then(Value::as_u64).unwrap_or(1200).clamp(1, 5000) as u32, shape != Some("rect")))
+                    })
+                } else { None };
+                sink(mark);
+            }
+        }
         let event = BrainEvent::parse(&text)?;
+        if matches!(event, BrainEvent::SessionCreated(_)) { return Err("duplicate session.created".into()); }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -481,7 +586,10 @@ impl<T: Transport> Client<T> {
                 }
                 self.labels.push(l.label.clone());
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                if !self.stopped && let Some(say) = &mut self.say { say(&s.text); }
+                self.said.push(s.text.clone());
+            }
             BrainEvent::Error(e) => self
                 .log
                 .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
@@ -490,7 +598,27 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                // Never leave a key or button held while a person considers a dialog.
+                if !self.b.input.held().is_empty() {
+                    self.release_input();
+                }
+                let before = self.poll_user()?;
+                let started = Instant::now();
+                self.approvals.retain(|_, a| a.expires > started);
+                let valid = self.approvals.len() < 256 && self.session.is_some() && r.cmd_id.as_ref().is_some_and(|id| !id.is_empty() && !self.seen_commands.contains(id) && !self.approvals.contains_key(id))
+                    && r.action.as_ref().is_some_and(|s| !s.trim().is_empty());
+                let prompt = format!("{}\nAction {}", r.summary, r.action.as_deref().unwrap_or_default());
+                let answer = valid && before == Decision::Ignore && !self.stopped && r.countdown_s.is_finite() && r.countdown_s > 0.0
+                    && self.confirm_action.as_mut().is_some_and(|ask| ask(&prompt, Duration::from_secs_f64(r.countdown_s.min(60.0))));
+                let after = self.poll_confirmation_input()?;
+                let approved = answer && after == Decision::Ignore && !self.stopped
+                    && started.elapsed().as_secs_f64() < r.countdown_s.min(APPROVAL_LIFETIME.as_secs_f64());
+                if approved {
+                    let ttl = Duration::from_secs_f64(r.countdown_s.min(APPROVAL_LIFETIME.as_secs_f64()));
+                    self.approvals.insert(r.cmd_id.clone().unwrap(), Approval {
+                        session: self.session.clone().unwrap(), line: r.action.clone().unwrap(), expires: started + ttl,
+                    });
+                }
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -525,7 +653,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::LiveState(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -549,6 +677,10 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            // A user interruption during a confirmation may have drained the queue.
+            if self.queue.front().is_none_or(|front| front.cmd_id != c.cmd_id) {
+                break;
+            }
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -565,7 +697,19 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+        // A wire flag alone never authorizes a secure field. Consume the local
+        // approval even on mismatch or failure so it cannot be replayed.
+        let approval = self.approvals.remove(&c.cmd_id);
+        if c.cmd_id.is_empty() || self.seen_commands.len() >= 100_000 || !self.seen_commands.insert(c.cmd_id.clone()) {
+            return CommandResult {
+                cmd_id: c.cmd_id.clone(), ok: false, at: self.now(), error: Some("duplicate_or_invalid_command_id".into()), observed: None,
+            };
+        }
+        let approved = approval.is_some_and(|a| a.expires > Instant::now()
+            && self.session.as_ref() == Some(&a.session) && a.line == c.line);
+        let mut checked = c.clone();
+        checked.confirmed = Some(approved && c.confirmed == Some(true));
+        let outcome = self.run(&checked);
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -595,6 +739,23 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // Releases must remain available without a dialog. All other actions
+        // in the interactive client require a decision on the actual command.
+        if self.confirm_each_action && !self.cfg.mode.posts_nothing()
+            && !matches!(&line, Line::Release { .. }) {
+            // This text goes only to the local confirmation UI, never the log.
+            let detail = format!("Session {}\nCommand {}\nMode {}\nFrame {:?}\nElement {:?}\nTarget {:?}\nAction {}",
+                self.session.as_deref().unwrap_or("unknown"), c.cmd_id, self.cfg.mode.as_str(), c.frame_seq.or(c.seq), c.element, c.target, c.line);
+            let yes = self.confirm_action.as_mut().is_some_and(|ask| ask(&detail, APPROVAL_LIFETIME));
+            let input = self.poll_confirmation_input()?;
+            if !yes || input != Decision::Ignore || self.stopped {
+                self.stopped = true;
+                self.stop_reason = Some("action was declined or interrupted");
+                self.approvals.clear();
+                self.release_input();
+                return Err("action_not_confirmed".into());
+            }
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -750,6 +911,23 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
+    /// Outside input cancels a pending dialog even in Background mode. The OS
+    /// adapter excludes only input directed at the local confirmation window.
+    fn poll_confirmation_input(&mut self) -> Result<Decision, String> {
+        let events = self.monitor.as_mut().map_or_else(Vec::new, |m| m());
+        let mut decision = Decision::Ignore;
+        for event in events {
+            let cancel = event.tag != EVENT_TAG && matches!(event.kind,
+                UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll);
+            let observed = self.on_user_event(event)?;
+            if observed == Decision::KillAll { decision = Decision::KillAll; }
+            else if decision != Decision::KillAll && (cancel || observed == Decision::Interrupt) {
+                decision = Decision::Interrupt;
+            }
+        }
+        Ok(decision)
+    }
+
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
@@ -878,6 +1056,7 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.stop_reason = Some("Esc pressed twice");
                 NackScope::Escape
             }
         };

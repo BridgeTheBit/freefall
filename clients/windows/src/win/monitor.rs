@@ -3,7 +3,7 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, IsChild, WindowFromPoint,
+    GA_ROOT, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
@@ -23,6 +24,30 @@ static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+static DIALOG: AtomicIsize = AtomicIsize::new(0);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Exclude input directed at this confirmation window from takeover detection.
+/// Escape remains monitored even while the dialog is open.
+pub fn dialog_window(hwnd: windows::Win32::Foundation::HWND) {
+    DIALOG.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
+pub fn clear_dialog() { DIALOG.store(0, Ordering::SeqCst); }
+
+/// Request the same fail-safe stop as two Escape presses from the local UI.
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    for event in hooks::hooks_lost(now()) { forward(Some(event)); }
+}
+pub fn stop_requested() -> bool { STOP_REQUESTED.load(Ordering::SeqCst) }
+
+fn in_dialog(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    let dialog = DIALOG.load(Ordering::SeqCst);
+    if dialog == 0 || hwnd.0.is_null() { return false; }
+    unsafe { hwnd.0 as isize == dialog || IsChild(windows::Win32::Foundation::HWND(dialog as *mut _), hwnd).as_bool()
+        || GetAncestor(hwnd, GA_ROOT).0 as isize == dialog }
+}
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -61,7 +86,11 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        if k.vkCode != hooks::VK_ESCAPE && in_dialog(unsafe { GetForegroundWindow() }) {
+            // Dialog navigation is local UI input.
+        } else {
+            forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        }
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -71,7 +100,9 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        if !in_dialog(unsafe { WindowFromPoint(m.pt) }) {
+            forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        }
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -85,6 +116,7 @@ pub struct Monitor {
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
@@ -161,5 +193,6 @@ impl Drop for Monitor {
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
     }
 }

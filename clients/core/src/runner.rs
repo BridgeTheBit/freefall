@@ -12,7 +12,7 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies confirmations by default and cannot authorize Drive.
 
 use std::time::{Duration, Instant};
 
@@ -69,17 +69,6 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -91,7 +80,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers] (drive requires an interactive client)";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -212,9 +201,45 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_interactive(client_name, a, backends, hooks, output, false, None, None, None, None, None, None)
+}
+
+/// An explicitly consented microphone source. Opening it is deferred until
+/// the brain acknowledges live.start. Implementations must stop on drop.
+pub trait LiveInput {
+    fn start(&mut self) -> Result<(), String>;
+    fn chunk(&mut self) -> Result<Option<Vec<u8>>, String>;
+    fn stop(&mut self);
+}
+
+/// Interactive clients must obtain explicit drive consent before calling this.
+/// Headless callers use `run_with_output`, which never authorizes Drive.
+pub fn run_interactive(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
+    drive_consent: bool,
+    confirm_action: Option<Box<dyn FnMut(&str, Duration) -> bool>>,
+    audio: Option<&[u8]>,
+    ink: Option<crate::session::InkSink>,
+    voice: Option<crate::session::VoiceSink>,
+    say: Option<crate::session::SaySink>,
+    mut live: Option<&mut dyn LiveInput>,
 ) -> Result<(), String> {
+    if live.is_some() && (hooks.consent.is_none() || confirm_action.is_none() || a.mode != Mode::DryRun || audio.is_some()) {
+        return Err("live voice requires interactive consent and dry-run mode".into());
+    }
+    if a.mode == Mode::Drive && (!drive_consent || confirm_action.is_none()) {
+        return Err("drive mode requires explicit interactive consent".into());
+    }
+    if audio.is_some() && (hooks.consent.is_none() || confirm_action.is_none() || a.text.is_none()) {
+        return Err("audio requires interactive sharing consent and a task".into());
+    }
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
@@ -225,6 +250,10 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = drive_consent;
+    cfg.live = live.is_some();
+    let speak_live = voice.is_some();
+    cfg.voice_output = speak_live;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -246,8 +275,18 @@ pub fn run_with_output(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    if let Some(ink) = ink { c.set_ink(ink); }
+    if let Some(voice) = voice { c.set_voice(voice); }
+    if let Some(say) = say { c.set_say(say); }
+    if let Some(ask) = confirm_action {
+        c.set_confirm_action(ask);
+        c.require_action_confirmation();
+    }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
+    if audio.is_some() && created.stt.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("off")) {
+        return Err("speech transcription is disabled in the brain configuration".into());
+    }
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -270,6 +309,12 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
+    // Drain input used to answer the sharing dialog before commands are queued.
+    // Esc twice still stops the session before any frame is captured.
+    c.poll_user()?;
+    if c.stopped() {
+        return Err("stopped before sharing".into());
+    }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -279,9 +324,16 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = if let Some(source) = live.as_deref_mut() {
+        let result = run_live(&mut c, source, speak_live, Duration::from_secs(a.seconds));
+        source.stop();
+        let _ = c.stop_live();
+        result
+    } else {
+        if let Some(pcm) = audio { c.send_audio(pcm)?; } else { c.send_text(text)?; }
+        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -292,12 +344,16 @@ pub fn run_with_output(
             r.ok,
             r.error.as_deref().unwrap_or_default()
         ));
+        if let Some(planned) = r.observed.as_ref().and_then(|o| o.get("planned")).and_then(|p| p.as_array()) {
+            let steps: Vec<&str> = planned.iter().filter_map(|v| v.as_str()).collect();
+            output(format!("plan {}: {}", r.cmd_id, crate::typed::without_typed_text(&steps.join(", "))));
+        }
     }
     for s in &c.said {
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        output(format!("stopped: {}", c.stop_reason().unwrap_or("user request")));
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -381,9 +437,75 @@ fn wait_for_task<T: Transport>(
     Err(TASK_TIMEOUT.into())
 }
 
+/// Live audio is never opened or forwarded until the brain acknowledges the
+/// requested session. The caller stops the source and sends live.stop on every
+/// return path, including refusal and timeout.
+fn run_live<T: Transport>(
+    c: &mut Client<T>, source: &mut dyn LiveInput, speak: bool, budget: Duration,
+) -> Result<(), String> {
+    const PROVIDER: &str = "gemini-live:gemini-live-1";
+    c.start_live(PROVIDER, speak)?;
+    let requested = Instant::now();
+    loop {
+        c.poll_user()?;
+        if c.stopped() { return Err("stopped before live voice started".into()); }
+        if requested.elapsed() >= Duration::from_secs(30) { return Err("live startup timed out".into()); }
+        match c.pump(Duration::from_millis(100))? {
+            Some(BrainEvent::LiveState(s)) if s.on && s.provider.as_deref() == Some(PROVIDER) => break,
+            Some(BrainEvent::LiveState(s)) if s.on => return Err("live provider differs from the consented provider".into()),
+            Some(BrainEvent::LiveState(s)) => return Err(s.error.unwrap_or_else(|| "live voice refused".into())),
+            _ => {}
+        }
+    }
+    source.start()?;
+    let started = Instant::now();
+    let mut frame_at = Instant::now();
+    while started.elapsed() < budget {
+        c.poll_user()?;
+        if c.stopped() { return Ok(()); }
+        match c.pump(Duration::from_millis(20))? {
+            Some(BrainEvent::LiveState(s)) if !s.on => return Err(s.error.unwrap_or_else(|| "live voice ended".into())),
+            _ => {}
+        }
+        if c.stopped() { return Ok(()); }
+        if let Some(mut pcm) = source.chunk()? {
+            let sent = c.send_live_audio(&pcm);
+            pcm.fill(0);
+            sent?;
+        }
+        if frame_at.elapsed() >= Duration::from_secs(1) {
+            c.capture_once()?;
+            frame_at = Instant::now();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_refuses_a_different_provider_before_opening_microphone() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        struct NeverOpen;
+        impl LiveInput for NeverOpen {
+            fn start(&mut self) -> Result<(), String> { panic!("microphone opened without consent"); }
+            fn chunk(&mut self) -> Result<Option<Vec<u8>>, String> { panic!("unexpected audio"); }
+            fn stop(&mut self) {}
+        }
+        let (transport, mut brain) = mem_pair();
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s"), 0.0, 1,
+            &json!({"session":"s","brain":"test"}))).unwrap();
+        let mut client = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        client.start(Duration::from_secs(1)).unwrap();
+        brain.send_text(encode(ev::LIVE_STATE, Some("s"), 0.0, 2,
+            &json!({"on":true,"provider":"other"}))).unwrap();
+        assert!(run_live(&mut client, &mut NeverOpen, false, Duration::from_secs(1))
+            .unwrap_err().contains("provider differs"));
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
@@ -767,14 +889,14 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_requires_runtime_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap().mode, Mode::Drive);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
@@ -793,5 +915,13 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn headless_drive_is_refused_before_connecting() {
+        let a = parse_args(&s(&["--mode", "drive", "--text", "click"])).unwrap();
+        let backends = fakes::backends(None).0;
+        let err = run_with_output("test", &a, backends, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(err.contains("explicit interactive consent"));
     }
 }

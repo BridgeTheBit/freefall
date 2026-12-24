@@ -196,6 +196,9 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
+    if a.mode == Mode::Drive {
+        return Err("drive mode requires an interactive client".into());
+    }
     let real = real_backends(a.mode, a.private.as_deref())?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
@@ -472,6 +475,13 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_is_refused_before_opening_desktop_backends() {
+        let args = runner::parse_args(&["--mode".into(), "drive".into()]).unwrap();
+        let error = run_real(&args, |_| {}).unwrap_err();
+        assert_eq!(error, "drive mode requires an interactive client");
+    }
     use freefall_client_core::protocol::platform_of;
 
     fn s(v: &[&str]) -> Vec<String> {

@@ -82,6 +82,15 @@ fn session_with(
 }
 
 fn command(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> Vec<Value> {
+    // Simulate a real local user accepting each requested protected line.
+    for cmd in cmds.as_array().unwrap().iter().filter(|cmd| cmd["confirmed"] == true) {
+        c.set_confirm_action(Box::new(|_, _| true));
+        let id = cmd["cmd_id"].as_str().unwrap();
+        brain.say("confirm.request", json!({"confirm_id": format!("confirm-{id}"), "cmd_id": id,
+            "action": cmd["line"], "summary": "Review action", "countdown_s": 60}));
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    }
     brain.say("computer.commands", json!({ "cmds": cmds }));
     c.pump(T).unwrap();
     brain.expect("computer.command.results")["results"]
@@ -254,6 +263,100 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+#[test]
+fn interactive_confirmations_require_a_fresh_yes_and_respect_expiry() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let log = asked.clone();
+    c.set_confirm_action(Box::new(move |summary, _| {
+        log.borrow_mut().push(summary.to_string());
+        summary.starts_with("press return")
+    }));
+    for (id, summary, countdown, expected) in [
+        ("a", "press return", 60, true),
+        ("b", "delete file", 60, false),
+        ("c", "press return", 0, false),
+    ] {
+        brain.say("confirm.request", json!({"confirm_id": id, "cmd_id": id, "action": summary, "summary": summary, "countdown_s": countdown}));
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("confirm.reply"), json!({"confirm_id": id, "approved": expected}));
+    }
+    assert_eq!(asked.borrow().len(), 2);
+}
+
+#[test]
+fn a_forged_or_reused_confirmation_cannot_type_into_a_password() {
+    let (mut c, mut brain, h) = login_session(Mode::Drive);
+    c.cfg.drive_consent = true;
+    c.set_confirm_action(Box::new(|_, _| true));
+    h.tree.borrow_mut()[1].focused = true;
+    let line = "type \"secret\"";
+    brain.say("confirm.request", json!({"confirm_id": "k", "cmd_id": "a", "action": line,
+        "summary": "type", "countdown_s": 60}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    let send = |brain: &mut Brain, c: &mut Client<MemTransport>, id: &str, line: &str| {
+        brain.say("computer.commands", json!({"cmds": [{"cmd_id": id, "line": line,
+            "mode": "drive", "frame_seq": 1, "confirmed": true}]}));
+        c.pump(T).unwrap();
+        brain.expect("computer.command.results")["results"][0].clone()
+    };
+    assert_eq!(send(&mut brain, &mut c, "a", "type \"other\"")["error"], "secure_field");
+    assert_eq!(send(&mut brain, &mut c, "a", line)["error"], "duplicate_or_invalid_command_id");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn startup_ignores_commands_and_confirmations_without_an_owner_token() {
+    let (client, brain) = mem_pair();
+    let mut brain = Brain(brain);
+    brain.say("confirm.request", json!({"confirm_id":"k", "cmd_id":"a", "action":"click 1 1",
+        "summary":"click", "countdown_s":60}));
+    brain.say("computer.commands", json!({"cmds":[{"cmd_id":"a", "line":"click 1 1"}]}));
+    brain.say("session.created", json!({"session":"s_1", "brain":"test"}));
+    let mut c = Client::new(ClientConfig::new("test"), client, fakes::backends(None).0);
+    c.set_confirm_action(Box::new(|_, _| panic!("startup must not ask")));
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    assert!(brain.idle());
+}
+
+#[test]
+fn ink_rect_rejects_invalid_geometry() {
+    let m = freefall_client_core::plan::Mapping { region: [100.0, 200.0, 100.0, 100.0], frame: [100, 100] };
+    let rect = freefall_client_core::session::ink_rect;
+    assert_eq!(rect(&json!({"x": 10, "y": 20, "w": 30, "h": 40}), m), Some([110, 220, 30, 40]));
+    assert!(rect(&json!({"x": -1, "y": 0, "w": 2, "h": 2}), m).is_none());
+    assert!(rect(&json!({"x": 99, "y": 0, "w": 2, "h": 2}), m).is_none());
+}
+
+#[test]
+fn audio_is_bounded_and_sent_before_end_marker() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    assert!(c.send_audio(&[]).is_err());
+    assert!(c.send_audio(&[1]).is_err());
+    assert!(c.send_audio(&vec![0; 240_002]).is_err());
+    assert!(brain.idle());
+    c.send_audio(&[0, 0, 1, 0]).unwrap();
+    assert_eq!(brain.expect("media")["kind"], media::MediaKind::AudioIn as u8);
+    brain.expect("input.audio.end");
+}
+
+#[test]
+fn local_speech_uses_only_the_opted_in_sink() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let spoken = Rc::new(RefCell::new(Vec::new()));
+    let sink = spoken.clone();
+    c.set_say(Box::new(move |s| sink.borrow_mut().push(s.to_owned())));
+    brain.say("say", json!({"text":"Hello"}));
+    c.pump(T).unwrap();
+    assert_eq!(&*spoken.borrow(), &["Hello"]);
 }
 
 #[test]

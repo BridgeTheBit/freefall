@@ -1,0 +1,40 @@
+name: Windows build and fixture tests
+
+on:
+  push:
+    paths:
+      - "clients/**"
+      - "protocol/**"
+      - "src/freefall/**"
+      - ".github/workflows/windows-build.yml"
+  pull_request:
+    paths:
+      - "clients/**"
+      - "protocol/**"
+      - "src/freefall/**"
+      - ".github/workflows/windows-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      FREEFALL_WINDOWS_E2E: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check installed Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - name: Build Windows client
+        run: cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows
+      - name: Run in-memory and fixture tests
+        run: cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-protocol -p freefall-windows

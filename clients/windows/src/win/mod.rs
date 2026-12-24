@@ -3,6 +3,7 @@
 
 pub mod ax;
 pub mod capture;
+pub mod controls;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
@@ -15,18 +16,28 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 
 use crate::winlist;
 
-/// Once per process, on the thread that runs the session: per-monitor DPI
-/// awareness (every coordinate is a physical pixel) and a COM apartment.
-pub fn init() -> Result<(), String> {
-    // SAFETY: process-wide settings, called before any window or COM object.
+/// Set coordinate awareness before creating any window in this process.
+pub fn init_dpi() {
     unsafe {
-        // Fails when already set (by a manifest): fine either way.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+thread_local! {
+    static COM_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Initialize COM once on the session thread, including repeated UI runs.
+pub fn init() -> Result<(), String> {
+    init_dpi();
+    if COM_READY.with(|ready| ready.get()) { return Ok(()); }
+    unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
     }
+    COM_READY.with(|ready| ready.set(true));
     Ok(())
 }
 
