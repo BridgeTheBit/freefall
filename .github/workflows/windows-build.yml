@@ -38,3 +38,12 @@ jobs:
         run: cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows
       - name: Run in-memory and fixture tests
         run: cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-protocol -p freefall-windows
+      - name: Build release client
+        run: cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
+      - name: Upload Windows client executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: freefall-windows-client-${{ github.sha }}
+          path: clients/target/release/freefall-windows.exe
+          if-no-files-found: error
+          retention-days: 14
